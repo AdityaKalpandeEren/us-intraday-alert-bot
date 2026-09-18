@@ -231,12 +231,27 @@ def model_c_breakout_retest(symbol, df, direction, regime) -> Optional[StrategyS
 def model_d_vwap_reclaim(symbol, df, direction, regime) -> Optional[StrategySignal]:
     """D. VWAP reclaim: price was on the wrong side of VWAP, then
     crosses and closes through it. A regime-change model rather than a
-    continuation model."""
+    continuation model.
+
+    Two conviction filters beyond the raw cross, added because a bare
+    cross treats a half-hearted wobble across the line the same as a
+    real reclaim:
+      - the cross candle must clear VWAP by a minimum ATR fraction
+        (config.VWAP_MIN_CLEAR_ATR), not just close a cent past it
+      - the cross candle needs at least modest relative volume
+        (config.VWAP_RECLAIM_MIN_RVOL) behind it
+    """
     if len(df) < config.VWAP_RECLAIM_LOOKBACK + 2:
         return None
     row, prev = df.iloc[-1], df.iloc[-2]
-    vwap, close = _f(row.get("vwap")), _f(row.get("close"))
-    if vwap <= 0:
+    vwap, close, atr = _f(row.get("vwap")), _f(row.get("close")), _atr(row)
+    if vwap <= 0 or atr <= 0:
+        return None
+    rvol = _f(row.get("rvol"))
+    if rvol < config.VWAP_RECLAIM_MIN_RVOL:
+        return None
+    clear = abs(close - vwap) >= atr * config.VWAP_MIN_CLEAR_ATR
+    if not clear:
         return None
     window = df.iloc[-(config.VWAP_RECLAIM_LOOKBACK + 1):-1]
 
@@ -246,42 +261,69 @@ def model_d_vwap_reclaim(symbol, df, direction, regime) -> Optional[StrategySign
         if not (was_below and crossed):
             return None
         return _build(symbol, "D_VWAP_RECLAIM", direction, row, regime,
-                      f"reclaimed VWAP {vwap:.2f} from below", 65, _f(row.get("low")))
+                      f"reclaimed VWAP {vwap:.2f} from below (rvol {rvol:.1f}x)", 65, _f(row.get("low")))
 
     was_above = (window["close"] > window["vwap"]).sum() >= config.VWAP_RECLAIM_MIN_BARS
     crossed = _f(prev.get("close")) >= _f(prev.get("vwap")) and close < vwap
     if not (was_above and crossed):
         return None
     return _build(symbol, "D_VWAP_RECLAIM", direction, row, regime,
-                  f"lost VWAP {vwap:.2f} from above", 65, _f(row.get("high")))
+                  f"lost VWAP {vwap:.2f} from above (rvol {rvol:.1f}x)", 65, _f(row.get("high")))
 
 
 def model_e_vwap_rejection(symbol, df, direction, regime) -> Optional[StrategySignal]:
     """E. VWAP rejection: price tests VWAP from the trending side and
     is rejected, continuing away from it. The mirror of D - included so
     the two can be compared directly, since they cannot both be right
-    about what VWAP means in the same regime."""
+    about what VWAP means in the same regime.
+
+    Originally this fired on any single-candle touch-and-reject with no
+    check that a trend was actually established beforehand - it could
+    (and did) fire in the middle of chop, on the first touch of the day,
+    with nothing defending the level. Three filters added, matching the
+    conviction checks D already had plus the "established trend" gate
+    the live check_vwap_retest (strategy/screener.py) already uses in
+    production:
+      - most of the last few bars must already have been on the trend
+        side of VWAP (config.VWAP_REJECTION_TREND_LOOKBACK /
+        _MIN_TREND_BARS) - a level with no prior trend behind it isn't
+        being "defended", it's just being crossed
+      - the rejection close must clear VWAP by a minimum ATR fraction
+        (config.VWAP_MIN_CLEAR_ATR), not just close a cent past it
+      - the rejection candle needs at least modest relative volume
+        (config.VWAP_REJECTION_MIN_RVOL) behind it
+    """
+    if len(df) < config.VWAP_REJECTION_TREND_LOOKBACK + 2:
+        return None
     row = df.iloc[-1]
     vwap, close = _f(row.get("vwap")), _f(row.get("close"))
     atr = _atr(row)
     if vwap <= 0 or atr <= 0:
         return None
+    rvol = _f(row.get("rvol"))
+    if rvol < config.VWAP_REJECTION_MIN_RVOL:
+        return None
+    if abs(close - vwap) < atr * config.VWAP_MIN_CLEAR_ATR:
+        return None
     tol = atr * config.RETEST_TOUCH_ATR
+    window = df.iloc[-(config.VWAP_REJECTION_TREND_LOOKBACK + 1):-1]
 
     if direction == "long":
+        established = (window["close"] > window["vwap"]).sum() >= config.VWAP_REJECTION_MIN_TREND_BARS
         touched = _f(row.get("low")) <= vwap + tol
         rejected = close > vwap and close > _f(row.get("open"))
-        if not (touched and rejected):
+        if not (established and touched and rejected):
             return None
         return _build(symbol, "E_VWAP_REJECTION", direction, row, regime,
-                      f"rejected off VWAP {vwap:.2f} as support", 70, _f(row.get("low")))
+                      f"rejected off VWAP {vwap:.2f} as support (rvol {rvol:.1f}x)", 70, _f(row.get("low")))
 
+    established = (window["close"] < window["vwap"]).sum() >= config.VWAP_REJECTION_MIN_TREND_BARS
     touched = _f(row.get("high")) >= vwap - tol
     rejected = close < vwap and close < _f(row.get("open"))
-    if not (touched and rejected):
+    if not (established and touched and rejected):
         return None
     return _build(symbol, "E_VWAP_REJECTION", direction, row, regime,
-                  f"rejected off VWAP {vwap:.2f} as resistance", 70, _f(row.get("high")))
+                  f"rejected off VWAP {vwap:.2f} as resistance (rvol {rvol:.1f}x)", 70, _f(row.get("high")))
 
 
 def model_f_ema_pullback(symbol, df, direction, regime) -> Optional[StrategySignal]:

@@ -90,7 +90,21 @@ OPENING_RANGE_MINUTES = 30
 # --- VWAP reclaim model ---
 VWAP_RECLAIM_LOOKBACK = 6
 VWAP_RECLAIM_MIN_BARS = 4        # bars on the wrong side before a reclaim counts
+VWAP_RECLAIM_MIN_RVOL = 1.15     # reclaim candle needs at least modest volume support,
+                                  # or a cross is just noise wobbling across the line
+VWAP_MIN_CLEAR_ATR = 0.15        # D/E: close must clear VWAP by this many ATRs, not
+                                  # just a cent over/under it - filters marginal closes
 CONFLUENCE_MAX_ATR = 0.5         # EMA and VWAP within this = one zone
+
+# --- VWAP rejection model ---
+# Unlike D (which checks the prior bars WERE on the wrong side before the
+# cross), E previously had no context check at all - it would fire on a
+# VWAP touch in the middle of chop with no established trend behind it.
+# These mirror the same "established trend" gate the live
+# check_vwap_retest already uses in strategy/screener.py.
+VWAP_REJECTION_TREND_LOOKBACK = 5    # prior bars checked for an established trend
+VWAP_REJECTION_MIN_TREND_BARS = 3    # at least this many must already be on the trend side
+VWAP_REJECTION_MIN_RVOL = 1.15       # rejection candle needs volume behind the defense
 
 # --- Regime classifier ---
 REGIME_FILTER_ENABLED = os.getenv("REGIME_FILTER_ENABLED", "true").lower() == "true"
