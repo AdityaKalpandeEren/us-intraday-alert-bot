@@ -470,3 +470,88 @@ jobs:
           gh cache list --repo "$GITHUB_REPOSITORY" --key us-lcr- --sort created_at --order desc --limit 100 \
             --json id,key --jq '.[] | select(.key | startswith("us-lcr-")) | .id' \
             | tail -n +11 | head -n 40 | xargs -r -n1 gh cache delete --repo "$GITHUB_REPOSITORY" || true
+
+  # AlgoPulse Android app data: every run publishes ONE compact JSON of all
+  # paper-trading systems (research strategies, V3, V5, SCR, LCR) as the asset
+  # of the `dashboard-data` release, which the app downloads (public URL, no
+  # token in the phone). dashboard/export.py `plan` restores only the state
+  # caches that changed since the last publish (exact keys, the jobs' own path
+  # lists); `build` carries the rest over. Read-only for the trading jobs: it
+  # never saves a cache. Its own failure never fails the run.
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    continue-on-error: true
+    permissions:
+      contents: write     # upload the release asset
+      actions: read       # list caches + recent runs (health section)
+    concurrency:
+      group: us-dashboard
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: dashboard
+
+      - name: Plan (changed state caches + run health)
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sfL -o prev.json.gz "https://github.com/$GITHUB_REPOSITORY/releases/download/dashboard-data/dashboard.json.gz" || rm -f prev.json.gz
+          python3 dashboard/export.py plan --market US --prev prev.json.gz --health-out health.json >> "$GITHUB_OUTPUT"
+
+      - name: Restore research paper-trading state
+        if: steps.plan.outputs.research != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            live_state
+            backtest/ml/cache
+          key: ${{ steps.plan.outputs.research }}
+
+      - name: Restore US V3 state
+        if: steps.plan.outputs.us_v3 != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            live_state/us_v3
+            backtest/ml/cache/v3us
+          key: ${{ steps.plan.outputs.us_v3 }}
+
+      - name: Restore US V5 state
+        if: steps.plan.outputs.us_v5 != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            live_state/us_v5
+            us_v5/cache
+          key: ${{ steps.plan.outputs.us_v5 }}
+
+      - name: Restore US SCR state
+        if: steps.plan.outputs.us_scr != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            live_state/us_scr
+            us_scr/cache
+          key: ${{ steps.plan.outputs.us_scr }}
+
+      - name: Restore US LCR state
+        if: steps.plan.outputs.us_lcr != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: live_state/us_lcr
+          key: ${{ steps.plan.outputs.us_lcr }}
+
+      - name: Build + publish dashboard.json.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCES: ${{ steps.plan.outputs.sources }}
+        run: |
+          python3 dashboard/export.py build --market US --root . --prev prev.json.gz \
+            --sources "$SOURCES" --health health.json --out dashboard.json.gz
+          gh release view dashboard-data --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create dashboard-data --repo "$GITHUB_REPOSITORY" --prerelease --title "AlgoPulse app data" \
+              --notes "Machine-written by the dashboard job every run: dashboard.json.gz for the AlgoPulse Android app. Not a software release."
+          gh release upload dashboard-data dashboard.json.gz --repo "$GITHUB_REPOSITORY" --clobber
